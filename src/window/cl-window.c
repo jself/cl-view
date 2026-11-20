@@ -16,8 +16,8 @@
 //
 // While the window isn't focused, something new in the board's Needs You (a
 // flag or an alert it hasn't seen before) asks for attention: KDE highlights its taskbar entry,
-// other desktops do what they do for an app that wants you. It checks
-// /api/needs every few seconds, through the page so the sign-in comes along.
+// other desktops do what they do for an app that wants you. The page checks
+// /api/needs every few seconds, so the sign-in comes along (add_needs_script).
 #include <gtk/gtk.h>
 #include <webkit/webkit.h>
 
@@ -135,12 +135,11 @@ static void on_load(WebKitWebView *v, WebKitLoadEvent e, gpointer _) {
 
 // ---- attention: Needs You got something new ----
 
-#define NEEDS_EVERY_S 4
+#define NEEDS_EVERY_MS 4000
 // Every id read so far (NULL before the first read). Only an id never seen
 // before asks for attention: a flag that leaves Needs You while Claude works
 // on the ticket and comes back when it stops is the same flag, not news.
 static GHashTable *needs_seen;
-static gboolean needs_pending; // a read is under way; don't start another
 
 // Asking to be activated without the user having just clicked on us: KWin
 // (and Mutter) refuse to move focus and mark the window as demanding
@@ -151,17 +150,11 @@ static void want_attention(void) {
     gtk_window_present(window);
 }
 
-static void on_needs(GObject *src, GAsyncResult *res, gpointer _) {
-    needs_pending = FALSE;
-    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(src), res, NULL);
-    // Not signed in, the server restarting or slow: try again next time.
-    if (!v) return;
-    if (!jsc_value_is_string(v)) {
-        g_object_unref(v);
-        return;
-    }
+// What the page's needs script (below) read: the ids, a line each.
+static void on_needs(WebKitUserContentManager *m, JSCValue *v, gpointer _) {
+    (void)m;
+    if (!jsc_value_is_string(v)) return;
     char *text = jsc_value_to_string(v);
-    g_object_unref(v);
     gboolean first = !needs_seen, fresh = FALSE;
     if (first) needs_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     char **ids = g_strsplit(text, "\n", -1);
@@ -176,18 +169,42 @@ static void on_needs(GObject *src, GAsyncResult *res, gpointer _) {
     if (fresh && !first) want_attention();
 }
 
-static gboolean check_needs(gpointer _) {
-    const char *uri = webkit_web_view_get_uri(view);
-    if (needs_pending || !uri || !same_origin(uri)) return G_SOURCE_CONTINUE;
-    needs_pending = TRUE;
-    // An isolated world: the page's own scripts can't get in its way. The
-    // timeout ends a read the server never answers, so the next can start.
-    static const char js[] = "const r = await fetch('/api/needs', {cache: 'no-store', signal: AbortSignal.timeout(10000)});"
-                             "if (!r.ok) return null;"
-                             "const j = await r.json();"
-                             "return Array.isArray(j.needs) ? j.needs.join('\\n') : null;";
-    webkit_web_view_call_async_javascript_function(view, js, -1, NULL, "cl-window", NULL, NULL, on_needs, NULL);
-    return G_SOURCE_CONTINUE;
+// The page reads /api/needs itself, so the sign-in comes along, and posts
+// what it read to on_needs. It runs in an isolated world (the page's own
+// scripts can't get in its way) that each of cl's pages gets once, when it
+// loads. Asking it from here every few seconds instead
+// (webkit_web_view_call_async_javascript_function into that world) leaked
+// about 170 KB in the web process per call, which is what grew it by
+// gigabytes over a day (CL-186). The timeout ends a read the server never
+// answers, so the next can start; not signed in or the server restarting,
+// it tries again next time.
+static void add_needs_script(WebKitUserContentManager *m) {
+    webkit_user_content_manager_register_script_message_handler(m, "clNeeds", "cl-window");
+    g_signal_connect(m, "script-message-received::clNeeds", G_CALLBACK(on_needs), NULL);
+    char *url = g_strescape(start_url, NULL);
+    char *js = g_strdup_printf(
+        "if (location.origin === new URL(\"%s\").origin) {"
+        "  let reading = false;"
+        "  const read = async () => {"
+        "    if (reading) return;"
+        "    reading = true;"
+        "    try {"
+        "      const r = await fetch('/api/needs', {cache: 'no-store', signal: AbortSignal.timeout(10000)});"
+        "      const j = r.ok ? await r.json() : null;"
+        "      if (Array.isArray(j?.needs)) webkit.messageHandlers.clNeeds.postMessage(j.needs.join('\\n'));"
+        "    } catch {}"
+        "    reading = false;"
+        "  };"
+        "  read();"
+        "  setInterval(read, %d);"
+        "}",
+        url, NEEDS_EVERY_MS);
+    WebKitUserScript *script = webkit_user_script_new_for_world(js, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+                                                                WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, "cl-window", NULL, NULL);
+    webkit_user_content_manager_add_script(m, script);
+    webkit_user_script_unref(script);
+    g_free(js);
+    g_free(url);
 }
 
 static gboolean act_reload(GtkWidget *w, GVariant *args, gpointer _) {
@@ -253,6 +270,7 @@ static void activate(GtkApplication *app, gpointer _) {
     g_signal_connect(view, "create", G_CALLBACK(on_create), NULL);
     g_signal_connect(view, "notify::title", G_CALLBACK(on_title), NULL);
     g_signal_connect(view, "load-changed", G_CALLBACK(on_load), NULL);
+    add_needs_script(webkit_web_view_get_user_content_manager(view));
 
     window = GTK_WINDOW(gtk_application_window_new(app));
     gtk_window_set_title(window, "cl");
@@ -292,7 +310,6 @@ static void activate(GtkApplication *app, gpointer _) {
 
     gtk_window_present(window);
     gtk_widget_grab_focus(GTK_WIDGET(view));
-    g_timeout_add_seconds(NEEDS_EVERY_S, check_needs, NULL);
 }
 
 int main(int argc, char **argv) {

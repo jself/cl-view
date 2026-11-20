@@ -3,7 +3,8 @@
 //! review.zig), so the two always agree.
 //!
 //!   GET  /board                         the page
-//!   GET  /api/board                     projects, tickets, sessions, profiles
+//!   GET  /api/board                     projects, tickets (not Done ones), sessions, profiles
+//!   GET  /api/board/done                the Done tickets (but those with a live session)
 //!   GET  /api/needs                     what is in Needs You, as ids (cl-window's attention check)
 //!   GET  /api/ticket/<key>              one ticket in full (+ session tail, review, test plan)
 //!   POST /api/ticket                    new ticket
@@ -373,7 +374,11 @@ fn route(ctx: Ctx, cfg: config.Config, db: board.Db, a: std.mem.Allocator, req: 
         return error.NotFound;
     }
     if (!post) {
-        if (std.mem.eql(u8, what, "board")) return getBoard(ctx, cfg, db, a, req);
+        if (std.mem.eql(u8, what, "board")) {
+            if (name.len == 0) return getBoard(ctx, cfg, db, a, req, .open);
+            if (std.mem.eql(u8, name, "done")) return getBoard(ctx, cfg, db, a, req, .done);
+            return error.NotFound;
+        }
         if (std.mem.eql(u8, what, "needs")) return getNeeds(ctx, cfg, db, a, req);
         if (std.mem.eql(u8, what, "ticket") and name.len > 0) return getTicket(ctx, cfg, db, a, req, name);
         if (std.mem.eql(u8, what, "image")) return getImage(ctx, cfg, a, req, name, action);
@@ -851,8 +856,8 @@ fn launchKind(b: Body) review.Kind {
 
 /// A ticket as the board's columns show it: the long texts only its popup
 /// shows (GET /api/ticket sends them in full) are left out. The board asks
-/// for every ticket, Done ones too, every few seconds: with them, that was
-/// a megabyte each time on a board with 160 tickets.
+/// for its tickets every few seconds: with them, that was a megabyte each
+/// time on a board with 160 tickets.
 fn listTicket(a: std.mem.Allocator, t: board.Ticket, ar: ?autoreview.Review) !board.Ticket {
     var out = t;
     out.review_guide = "";
@@ -933,7 +938,15 @@ fn sessionStatuses(ctx: Ctx, cfg: config.Config, a: std.mem.Allocator) !struct {
     return .{ .rows = rows.items, .map = map, .busy = busy.items };
 }
 
-fn getBoard(ctx: Ctx, cfg: config.Config, db: board.Db, a: std.mem.Allocator, req: *std.http.Server.Request) !void {
+/// Which tickets GET /api/board sends: the open ones, every few seconds
+/// (with the Done ones' etag), or the Done ones, which the page asks for only
+/// when that etag changes. Done tickets were most of the board (CL-165) and
+/// change least, and a full board every time it changed, parsed and redrawn
+/// by the page, grew cl window's WebKit process by gigabytes overnight
+/// (CL-186).
+const BoardPart = enum { open, done };
+
+fn getBoard(ctx: Ctx, cfg: config.Config, db: board.Db, a: std.mem.Allocator, req: *std.http.Server.Request, part: BoardPart) !void {
     const ss = try sessionStatuses(ctx, cfg, a);
     const tickets = try board.listTickets(db, a, .{});
     var rows: std.ArrayList(TicketRow) = .empty;
@@ -949,11 +962,14 @@ fn getBoard(ctx: Ctx, cfg: config.Config, db: board.Db, a: std.mem.Allocator, re
             .has_plan = std.mem.trim(u8, t.plan_md, " \t\r\n").len > 0,
         });
     }
+    const split = try splitDone(a, rows.items);
+    if (part == .done) return okCached(req, split.done, null);
     var profiles: std.ArrayList([]const u8) = .empty;
     for (cfg.profiles) |p| try profiles.append(a, p.name);
     const b: Board = .{
         .projects = try board.listProjects(db, a),
-        .tickets = rows.items,
+        .tickets = split.open,
+        .done_etag = split.done.etag,
         .sessions = ss.rows,
         // Hidden projects' too: the page leaves them out as it does their tickets.
         .alerts = try alerts.list(ctx, db, a, true),
@@ -970,12 +986,66 @@ fn getBoard(ctx: Ctx, cfg: config.Config, db: board.Db, a: std.mem.Allocator, re
     try okCached(req, try cached(a, b), ctx.nowSeconds());
 }
 
+/// What GET /api/board/done sends.
+const DoneBoard = struct { tickets: []const TicketRow };
+
+/// The board's rows (in order) as GET /api/board's tickets and GET
+/// /api/board/done's response, whose etag the board carries as done_etag.
+/// A Done ticket whose session is still live stays with the open ones: its
+/// status (busy, idle...) changes as often as theirs, and with it in, every
+/// change would send all the Done tickets again. Without a live session,
+/// nothing in a Done row follows the sessions.
+fn splitDone(a: std.mem.Allocator, rows: []const TicketRow) !struct { open: []const TicketRow, done: Cached } {
+    var open: std.ArrayList(TicketRow) = .empty;
+    var done: std.ArrayList(TicketRow) = .empty;
+    for (rows) |r| try (if (r.ticket.stage == .done and r.status.len == 0) &done else &open).append(a, r);
+    return .{ .open = open.items, .done = try cached(a, DoneBoard{ .tickets = done.items }) };
+}
+
+test "splitDone: Done tickets apart, with an etag that only they change" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const row = struct {
+        fn of(key: []const u8, stage: board.Stage, status: []const u8) TicketRow {
+            return .{ .ticket = std.mem.zeroInit(board.Ticket, .{ .key = key, .title = "t", .stage = stage }), .status = status };
+        }
+    }.of;
+    var rows = [_]TicketRow{ row("CL-3", .running, "busy"), row("CL-2", .done, ""), row("CL-1", .done, "idle") };
+    const first = try splitDone(a, &rows);
+    // The live Done ticket stays with the open ones, in order.
+    try std.testing.expectEqual(@as(usize, 2), first.open.len);
+    try std.testing.expectEqualStrings("CL-3", first.open[0].ticket.key);
+    try std.testing.expectEqualStrings("CL-1", first.open[1].ticket.key);
+    try std.testing.expect(std.mem.indexOf(u8, first.done.body, "\"CL-2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first.done.body, "\"CL-1\"") == null);
+    // The page sends the etag back as is: it must be the response's.
+    try std.testing.expectEqualStrings(first.done.etag, (try cached(a, DoneBoard{ .tickets = &.{rows[1]} })).etag);
+
+    // Open tickets and live sessions change: the Done etag doesn't.
+    rows[0].status = "idle";
+    rows[0].ticket.stage = .review;
+    rows[2].status = "busy";
+    const again = try splitDone(a, &rows);
+    try std.testing.expectEqualStrings(first.done.etag, again.done.etag);
+    // A Done ticket changes, or one's session ends: it does.
+    rows[1].ticket.title = "renamed";
+    try std.testing.expect(!std.mem.eql(u8, first.done.etag, (try splitDone(a, &rows)).done.etag));
+    rows[1].ticket.title = "t";
+    rows[2].status = "";
+    try std.testing.expect(!std.mem.eql(u8, first.done.etag, (try splitDone(a, &rows)).done.etag));
+}
+
 /// What GET /api/board sends. No clock in it: the time goes in a header
 /// (x-now), so the body only changes when the board does, and the page's
 /// refreshes get 304 while nothing moved (`okCached`), which is most of them.
 const Board = struct {
     projects: []const board.Project,
+    /// Not the Done ones (`BoardPart`).
     tickets: []const TicketRow,
+    /// The etag GET /api/board/done has now: the page fetches the Done
+    /// tickets again when it changes.
+    done_etag: []const u8,
     sessions: []const SessionRow,
     /// Hidden projects' too: the page leaves them out as it does their tickets.
     alerts: []const alerts.Alert,
@@ -1022,7 +1092,7 @@ test "the board's etag: the same while nothing changed, new when something did" 
     defer arena.deinit();
     const a = arena.allocator();
     var rows = [_]TicketRow{.{ .ticket = std.mem.zeroInit(board.Ticket, .{ .key = "CL-1", .title = "t", .stage = .running }), .status = "busy" }};
-    const b: Board = .{ .projects = &.{}, .tickets = &rows, .sessions = &.{}, .alerts = &.{}, .profiles = &.{"work"}, .build = "abc", .images_dir = "/i", .voice = .{ .on = false, .tts = false, .split = false, .speed = 1, .pitch = 1 } };
+    const b: Board = .{ .projects = &.{}, .tickets = &rows, .done_etag = "\"0\"", .sessions = &.{}, .alerts = &.{}, .profiles = &.{"work"}, .build = "abc", .images_dir = "/i", .voice = .{ .on = false, .tts = false, .split = false, .speed = 1, .pitch = 1 } };
 
     const first = try cached(a, b);
     const again = try cached(a, b);

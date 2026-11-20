@@ -690,6 +690,7 @@ const state = {
   data: null, view: store("cl-view") || "board", filter: "all", project: "", subs: store("cl-subs") === "1", done: store("cl-done") === "1", parked: store("cl-parked") !== "0", todos: store("cl-todos") !== "0",
   search: "", needsOpen: store("cl-needs") !== "0", todayOpen: store("cl-today") !== "0", needsHidden: store("cl-needs-hidden") === "1", open: null, detail: null, tab: null, picks: {}, other: {}, checks: {},
   sending: false, editing: null, edit: {}, hiddenProjects: store("cl-hidden-projects") === "1",
+  doneRows: [], doneEtag: null, // the Done tickets (loadDone)
 };
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -966,8 +967,17 @@ async function loadBoard() {
   if (r.status !== 304) {
     const j = await r.json().catch(() => null);
     if (!r.ok || !j) { toast(j?.error || r.statusText, true); return; }
-    state.data = j; state.etag = r.headers.get("etag");
+    // The Done tickets come separately, only when they changed. Without
+    // them, keep the board shown; the next refresh tries again.
+    let etag = r.headers.get("etag");
+    if (!await loadDone(j.done_etag)) { if (state.data) return; etag = null; }
     for (const row of j.tickets) { row.ticket.ar = row.autoreview; row.ticket.has_plan = row.has_plan; }
+    // In the server's order (board.listTickets): latest change first. A
+    // ticket that left Done between the two reads is in both: the open one counts.
+    const open = new Set(j.tickets.map((row) => row.ticket.key));
+    j.tickets = j.tickets.concat(state.doneRows.filter((row) => !open.has(row.ticket.key)))
+      .sort((x, y) => y.ticket.updated - x.ticket.updated || y.ticket.id - x.ticket.id);
+    state.data = j; state.etag = etag;
   }
   if (!state.data) return;
   state.data.now = Number(r.headers.get("x-now")) || Date.now() / 1000;
@@ -978,7 +988,23 @@ async function loadBoard() {
   if (state.open) loadDetail(state.open, true);
   if (!document.hidden) pushTidy();
 }
-function editedLocally() { state.etag = null; }
+// The Done tickets (those without a live session), fetched again only when
+// the board says they changed (its done_etag): they are most of the tickets
+// and change least. False when they couldn't be fetched.
+async function loadDone(etag) {
+  if (etag === state.doneEtag) return true;
+  try {
+    const r = await fetch("/api/board/done", { cache: "no-store" });
+    if (!r.ok) return false;
+    const j = await r.json();
+    for (const row of j.tickets) { row.ticket.ar = row.autoreview; row.ticket.has_plan = row.has_plan; }
+    state.doneRows = j.tickets; state.doneEtag = r.headers.get("etag");
+    return true;
+  } catch { return false; }
+}
+// A move shown before the server answers changes the rows themselves, Done
+// ones too (they're kept between refreshes): the next refresh fetches both again.
+function editedLocally() { state.etag = null; state.doneEtag = null; }
 function offline(on) { document.getElementById("offBar").hidden = !on; }
 // cl was rebuilt and restarted (an after-merge command, say): the page is
 // from the old build. Reload, which keeps your place (see "where you were"),

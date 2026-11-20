@@ -411,7 +411,11 @@ web.font_size = 16              # text size of the board and terminal pages, in 
   with the browser's Back: the board shows again as you left it, at once,
   from the browser's back/forward cache, and refreshes. Opening the same
   terminal again goes Forward to it the same way, and it reconnects. Only
-  when the browser didn't keep a page is it loaded again, as before. (The
+  when the browser didn't keep a page is it loaded again, as before. A
+  terminal whose page went (back to the board, closed, or a phone that
+  dropped the connection) keeps its `cl attach` and tmux client for 15
+  minutes, so coming back within that picks up where it was; then cl web
+  hangs it up. (The
   pages and the board's data are sent `Cache-Control: private, no-cache`,
   checked with cl web on every load, rather than `no-store`, which keeps a
   page out of that cache.)
